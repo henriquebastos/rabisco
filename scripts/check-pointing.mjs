@@ -93,9 +93,28 @@ try {
   r = await post('/api/requests', { text: 'e isto', since: t, until: t + 500 });
   assert.notEqual(r.json.request.pointing.via, 'circle', 'a straight pass is not a circle');
 
+  // 4b. A pencil stroke around B beats a mouse loop around A of the same size,
+  // which the window can catch from a gesture just before the dictation.
+  const now = Date.now();
+  for (let i = 0; i <= 24; i++) {
+    const a = (i / 24) * 2 * Math.PI;
+    pointer(50 + 90 * Math.cos(a), 30 + 60 * Math.sin(a), now + i * 20);
+  }
+  const ring = Array.from({ length: 25 }, (_, i) => {
+    const a = (i / 24) * 2 * Math.PI;
+    return [90 * Math.cos(a), 60 * Math.sin(a)];
+  });
+  await post('/api/elements', { id: 'ring', type: 'freedraw', x: 350, y: 30, points: ring });
+  await sleep(100);
+  r = await post('/api/requests', { text: 'apaga esse', since: now - 100, until: Date.now() + 1000 });
+  assert.ok(r.json.request.pointing.circled.some((e) => e.id === 'A'), 'the mouse loop around A counts too');
+  assert.equal(r.json.request.pointing.via, 'circle');
+  assert.deepEqual(r.json.request.pointing.target.map((e) => e.id), ['B'], 'a pencil circle wins over a mouse loop');
+  await fetch(`${base}/api/elements/ring`, { method: 'DELETE' });
+
   // 5. The request list and the focus image.
   const list = await (await fetch(`${base}/api/requests?after=2`)).json();
-  assert.deepEqual(list.requests.map((q) => q.id), [3, 4]);
+  assert.deepEqual(list.requests.map((q) => q.id), [3, 4, 5]);
   const img = await fetch(`${base}/api/requests/3/image`);
   assert.equal(img.status, 200);
   assert.equal(img.headers.get('content-type'), 'image/png');

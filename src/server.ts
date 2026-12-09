@@ -32,6 +32,7 @@ import { isMainModule } from './core/entry.js';
 import { writePidFile, removePidFile } from './core/pidfile.js';
 import { renderScene, RenderError, MAX_SCALE } from './core/render/index.js';
 import { PointerTrail, resolvePointing, focusScene, type Pointing } from './core/pointing.js';
+import { notifyOwner, type NotifyResult } from './core/notify.js';
 import {
   CanvasFileImmutabilityError,
   CanvasFileReferenceError,
@@ -123,9 +124,24 @@ interface CanvasRequest {
   until: number;
   createdAt: string;
   pointing: Pointing;
+  status: 'pending' | 'taken';
+  takenAt?: string;
+  notify?: NotifyResult;
 }
 const canvasRequests: CanvasRequest[] = [];
 const MAX_REQUESTS = 200;
+
+// The agent session that answers the spoken requests of this drawing.
+let ownerSession: string | null = process.env.RABISCO_OWNER?.trim() || null;
+
+function wakeMessage(request: CanvasRequest): string {
+  const { via, target } = request.pointing;
+  const pointed = target.length > 0
+    ? `${target.map((e) => `${e.label ? `"${e.label}" ` : ''}${e.type} ${e.id}`).join(', ')} (${via})`
+    : 'nothing';
+  return `rabisco request ${request.id}: "${request.text}". Pointed at: ${pointed}. ` +
+    'Run `rabisco next` for the request and an image of the area.';
+}
 
 // Broadcast to all connected clients
 function broadcast(message: WebSocketMessage): void {
@@ -455,11 +471,40 @@ app.post('/api/requests', (req: Request, res: Response) => {
   );
   const request: CanvasRequest = {
     id: (canvasRequests[canvasRequests.length - 1]?.id ?? 0) + 1,
-    text, since, until, createdAt: new Date().toISOString(), pointing
+    text, since, until, createdAt: new Date().toISOString(), pointing, status: 'pending'
   };
   canvasRequests.push(request);
   if (canvasRequests.length > MAX_REQUESTS) canvasRequests.shift();
-  res.status(201).json({ success: true, request });
+  // The caller is a dictation sink with a short timeout: answer first, then wake the owner.
+  res.status(201).json({ success: true, request, owner: ownerSession });
+  void notifyOwner(ownerSession, wakeMessage(request)).then((result) => {
+    request.notify = result;
+    if (result.status === 'failed') logger.warn(`Request ${request.id}: wake of ${result.to} failed: ${result.error}`);
+  });
+});
+
+// Take the oldest pending request; null when none waits
+app.post('/api/requests/next', (_req: Request, res: Response) => {
+  const request = canvasRequests.find((r) => r.status === 'pending') ?? null;
+  if (request) {
+    request.status = 'taken';
+    request.takenAt = new Date().toISOString();
+  }
+  res.json({ success: true, request, pending: canvasRequests.filter((r) => r.status === 'pending').length });
+});
+
+// The agent session that gets the requests
+app.get('/api/owner', (_req: Request, res: Response) => {
+  res.json({ success: true, owner: ownerSession });
+});
+
+app.put('/api/owner', (req: Request, res: Response) => {
+  const owner = req.body?.owner;
+  if (owner !== null && (typeof owner !== 'string' || owner.trim() === '')) {
+    return res.status(400).json({ success: false, error: 'owner must be a session name or id, or null' });
+  }
+  ownerSession = owner === null ? null : owner.trim();
+  res.json({ success: true, owner: ownerSession });
 });
 
 // Requests after an id, oldest first

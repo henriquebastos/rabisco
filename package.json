@@ -6,7 +6,8 @@
   "type": "module",
   "bin": {
     "mcp-excalidraw-server": "dist/bin.js",
-    "excalidraw-canvas": "dist/bin.js"
+    "excalidraw-canvas": "dist/bin.js",
+    "rabisco": "dist/bin.js"
   },
   "scripts": {
     "start": "npm run build:server && node dist/index.js",
@@ -21,7 +22,7 @@
     "production": "npm run build && npm run canvas",
     "prepublishOnly": "npm run build",
     "sync:skills": "node scripts/sync-skills.mjs",
-    "test": "npm run test:mcp && npm run test:bind && npm run test:render && npm run test:state && npm run test:durable && npm run test:share && npm run test:paths && npm run test:pointing",
+    "test": "npm run test:mcp && npm run test:bind && npm run test:render && npm run test:state && npm run test:durable && npm run test:share && npm run test:paths && npm run test:pointing && npm run test:requests",
     "test:bind": "npm run build:server && node scripts/check-local-bind.mjs",
     "test:mcp": "npm run build:server && node scripts/check-mcp-stdio.mjs",
     "test:render": "npm run build:server && node scripts/check-render.mjs",
@@ -33,6 +34,7 @@
     "test:share": "npm run build:server && node scripts/check-share-url.mjs",
     "test:paths": "npm run build:server && node scripts/check-file-paths.mjs",
     "test:pointing": "npm run build:server && node scripts/check-pointing.mjs",
+    "test:requests": "npm run build:server && node scripts/check-requests.mjs",
     "type-check": "npx tsc --noEmit"
   },
   "dependencies": {

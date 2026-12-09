@@ -133,15 +133,29 @@ function describe(el: SceneElement, elements: SceneElement[]): PointedElement {
   return { id: el.id, type: el.type, label: labelOf(el, elements) };
 }
 
-// Shapes that a stroke or a mouse loop goes around. Smaller shapes come
-// first, so a loop inside a frame names the shape and not the frame.
-function circledShapes(paths: Array<Array<[number, number]>>, candidates: SceneElement[]): SceneElement[] {
-  const found = candidates.filter((shape) => {
+// Shapes that a pencil stroke or a mouse loop goes around, best first. A
+// stroke is more deliberate than a mouse loop, and the window can catch part
+// of a loop from just before the dictation, so strokes come first, then the
+// larger turn. Then smaller shapes come first, so a loop inside a frame
+// names the shape and not the frame.
+function circledShapes(
+  strokes: Array<Array<[number, number]>>,
+  mouseLoop: Array<[number, number]>,
+  candidates: SceneElement[],
+): SceneElement[] {
+  const turn = (paths: Array<Array<[number, number]>>, shape: SceneElement) => {
     const [cx, cy] = center(boxOf(shape));
-    return paths.some((path) => path.length > 2 && sweepAround(path, cx, cy) >= CIRCLE_SWEEP);
-  });
+    return Math.max(0, ...paths.filter((p) => p.length > 2).map((p) => sweepAround(p, cx, cy)));
+  };
   const area = (e: SceneElement) => (e.width ?? 0) * (e.height ?? 0);
-  return found.sort((a, b) => area(a) - area(b));
+  return candidates
+    .map((el) => ({ el, stroke: turn(strokes, el), mouse: turn([mouseLoop], el) }))
+    .filter((c) => c.stroke >= CIRCLE_SWEEP || c.mouse >= CIRCLE_SWEEP)
+    .map((c) => ({ ...c, byStroke: c.stroke >= CIRCLE_SWEEP, sweep: Math.max(c.stroke, c.mouse) }))
+    .sort((a, b) => Number(b.byStroke) - Number(a.byStroke)
+      || Math.round((b.sweep - a.sweep) / (Math.PI / 4))
+      || area(a.el) - area(b.el))
+    .map((c) => c.el);
 }
 
 // The shape under the pointer for the most samples; the latest wins a tie.
@@ -172,7 +186,7 @@ export function resolvePointing(
     .filter((e) => e.type === 'freedraw' && changedAt(e) >= since && changedAt(e) <= until)
     .map(freedrawPath);
   const mouseLoop = trail.map((s) => [s.x, s.y] as [number, number]);
-  const circled = circledShapes([...strokes, mouseLoop], candidates).map((e) => describe(e, elements));
+  const circled = circledShapes(strokes, mouseLoop, candidates).map((e) => describe(e, elements));
   const byId = new Map(elements.map((e) => [e.id, e]));
   const selected = selectedIds
     .map((id) => byId.get(id))
