@@ -31,6 +31,7 @@ import WebSocket from 'ws';
 import { isMainModule } from './core/entry.js';
 import { writePidFile, removePidFile } from './core/pidfile.js';
 import { renderScene, RenderError, MAX_SCALE } from './core/render/index.js';
+import { PointerTrail, resolvePointing, focusScene, type Pointing } from './core/pointing.js';
 import {
   CanvasFileImmutabilityError,
   CanvasFileReferenceError,
@@ -97,6 +98,34 @@ function getActiveSelection(): string[] {
   }
   return latestTab ? latestTab.selectedElementIds : [];
 }
+
+// The pointer trail and the focus of the canvas tabs, for spoken requests.
+const pointerTrail = new PointerTrail();
+interface TabFocus {
+  focused: boolean;
+  visible: boolean;
+  updatedAt: number;
+}
+const clientFocus = new Map<WebSocket, TabFocus>();
+
+function canvasFocused(): boolean {
+  for (const [ws, focus] of clientFocus.entries()) {
+    if (ws.readyState === WebSocket.OPEN && focus.focused && focus.visible) return true;
+  }
+  return false;
+}
+
+// Spoken requests: the text of one dictation and what it pointed at.
+interface CanvasRequest {
+  id: number;
+  text: string;
+  since: number;
+  until: number;
+  createdAt: string;
+  pointing: Pointing;
+}
+const canvasRequests: CanvasRequest[] = [];
+const MAX_REQUESTS = 200;
 
 // Broadcast to all connected clients
 function broadcast(message: WebSocketMessage): void {
@@ -211,6 +240,15 @@ wss.on('connection', (ws: WebSocket) => {
           selectedElementIds: msg.selectedElementIds.filter((id: unknown) => typeof id === 'string'),
           updatedAt: Date.now()
         });
+      } else if (msg && msg.type === 'pointer_updated' && Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
+        pointerTrail.add({
+          x: msg.x,
+          y: msg.y,
+          at: Number.isFinite(msg.at) ? msg.at : Date.now(),
+          button: msg.button === 'down' ? 'down' : 'up'
+        });
+      } else if (msg && msg.type === 'focus_updated') {
+        clientFocus.set(ws, { focused: !!msg.focused, visible: !!msg.visible, updatedAt: Date.now() });
       }
     } catch {
       // Ignore malformed client frames
@@ -220,6 +258,7 @@ wss.on('connection', (ws: WebSocket) => {
   ws.on('close', () => {
     clients.delete(ws);
     clientSelections.delete(ws);
+    clientFocus.delete(ws);
     logger.info('WebSocket connection closed');
   });
 
@@ -227,6 +266,7 @@ wss.on('connection', (ws: WebSocket) => {
     logger.error('WebSocket error:', error);
     clients.delete(ws);
     clientSelections.delete(ws);
+    clientFocus.delete(ws);
   });
 });
 
@@ -374,6 +414,81 @@ app.get('/api/selection', (_req: Request, res: Response) => {
     selectedElementIds,
     count: selectedElementIds.length
   });
+});
+
+// The pointer trail in scene coordinates, epoch ms window
+app.get('/api/pointer', (req: Request, res: Response) => {
+  const until = Number(req.query.until ?? Date.now());
+  const since = Number(req.query.since ?? until - 10_000);
+  if (!Number.isFinite(since) || !Number.isFinite(until)) {
+    return res.status(400).json({ success: false, error: 'since and until must be epoch milliseconds' });
+  }
+  const samples = pointerTrail.between(since, until);
+  res.json({ success: true, samples, latest: pointerTrail.latest() ?? null });
+});
+
+// Whether a canvas tab has the keyboard focus and is visible
+app.get('/api/focus', (_req: Request, res: Response) => {
+  res.json({ success: true, focused: canvasFocused(), tabs: clients.size });
+});
+
+const CanvasRequestSchema = z.object({
+  text: z.string().min(1),
+  since: z.number().int().positive(),
+  until: z.number().int().positive().optional()
+});
+
+// Record a spoken request with what the person pointed at while speaking
+app.post('/api/requests', (req: Request, res: Response) => {
+  const parsed = CanvasRequestSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return res.status(400).json({ success: false, error: `${issue?.path.join('.') || 'body'}: ${issue?.message ?? 'invalid'}` });
+  }
+  const { text, since } = parsed.data;
+  const until = parsed.data.until ?? Date.now();
+  if (since > until) {
+    return res.status(400).json({ success: false, error: 'since must not be after until' });
+  }
+  const pointing = resolvePointing(
+    Array.from(elements.values()), pointerTrail.between(since, until), getActiveSelection(), since, until
+  );
+  const request: CanvasRequest = {
+    id: (canvasRequests[canvasRequests.length - 1]?.id ?? 0) + 1,
+    text, since, until, createdAt: new Date().toISOString(), pointing
+  };
+  canvasRequests.push(request);
+  if (canvasRequests.length > MAX_REQUESTS) canvasRequests.shift();
+  res.status(201).json({ success: true, request });
+});
+
+// Requests after an id, oldest first
+app.get('/api/requests', (req: Request, res: Response) => {
+  const after = Number(req.query.after ?? 0);
+  res.json({ success: true, requests: canvasRequests.filter((r) => r.id > after) });
+});
+
+app.get('/api/requests/:id', (req: Request, res: Response) => {
+  const request = canvasRequests.find((r) => r.id === Number(req.params.id));
+  if (!request) return res.status(404).json({ success: false, error: 'request not found' });
+  res.json({ success: true, request });
+});
+
+// The area around the target, with the target outlined and the pointer trail
+app.get('/api/requests/:id/image', async (req: Request, res: Response) => {
+  const request = canvasRequests.find((r) => r.id === Number(req.params.id));
+  if (!request) return res.status(404).json({ success: false, error: 'request not found' });
+  try {
+    const scene = {
+      elements: focusScene(Array.from(elements.values()), request.pointing),
+      files: Object.fromEntries(files)
+    };
+    const result = await renderScene(scene, { format: 'png', dark: req.query.dark === '1', scale: 1, padding: 16 });
+    res.type('image/png').send(Buffer.from(result.data, 'base64'));
+  } catch (error) {
+    const status = error instanceof RenderError ? error.status : 500;
+    res.status(status).json({ success: false, error: (error as Error).message });
+  }
 });
 
 // Get all elements

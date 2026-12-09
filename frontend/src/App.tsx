@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useCallback } from 'react'
 import {
   Excalidraw,
   convertToExcalidrawElements,
@@ -119,6 +119,9 @@ interface ApiResponse {
 type SyncStatus = 'idle' | 'syncing' | 'success' | 'error';
 type SceneLoadStatus = 'loading' | 'ready' | 'failed';
 const AUTO_SYNC_DEBOUNCE_MS = 1200;
+// The pointer trail for spoken requests: 20 samples a second is enough to
+// see a loop around a shape and costs about 1 KB/s.
+const POINTER_REPORT_MS = 50;
 const SCENE_MUTATIONS = new Set([
   'element_created', 'element_updated', 'element_deleted', 'elements_batch_created'
 ]);
@@ -168,6 +171,37 @@ function App(): JSX.Element {
   // Image files the server already holds, so each sync uploads only new ones
   const serverFileIdsRef = useRef<Set<string>>(new Set())
   const lastReportedSelectionRef = useRef<string>('')
+  // Pointer reports for spoken requests: at most one per POINTER_REPORT_MS.
+  const lastPointerReportRef = useRef<{ x: number; y: number; at: number } | null>(null)
+
+  const reportToServer = useCallback((message: Record<string, unknown>): void => {
+    const socket = websocketRef.current
+    if (socket?.readyState !== WebSocket.OPEN) return
+    try {
+      socket.send(JSON.stringify(message))
+    } catch (error) {
+      console.warn(`Failed to report ${String(message.type)}:`, error)
+    }
+  }, [])
+
+  const reportFocus = useCallback((): void => {
+    reportToServer({
+      type: 'focus_updated',
+      focused: document.hasFocus(),
+      visible: document.visibilityState === 'visible'
+    })
+  }, [reportToServer])
+
+  useEffect(() => {
+    window.addEventListener('focus', reportFocus)
+    window.addEventListener('blur', reportFocus)
+    document.addEventListener('visibilitychange', reportFocus)
+    return () => {
+      window.removeEventListener('focus', reportFocus)
+      window.removeEventListener('blur', reportFocus)
+      document.removeEventListener('visibilitychange', reportFocus)
+    }
+  }, [reportFocus])
   const rememberServerFiles = (files: unknown): void => {
     const list = Array.isArray(files) ? files : Object.values((files as Record<string, unknown>) || {})
     for (const file of list as { id?: unknown }[]) {
@@ -349,6 +383,7 @@ function App(): JSX.Element {
     socket.onopen = () => {
       if (websocketRef.current !== socket) return
       setIsConnected(true)
+      reportFocus()
       void loadExistingElements()
     }
 
@@ -980,6 +1015,14 @@ function App(): JSX.Element {
             UIOptions={UI_OPTIONS}
             viewModeEnabled={sceneLoadStatus !== 'ready'}
             excalidrawAPI={(api: ExcalidrawAPIRefValue) => setExcalidrawAPI(api)}
+            onPointerUpdate={({ pointer, button }) => {
+              const now = Date.now()
+              const last = lastPointerReportRef.current
+              if (last && now - last.at < POINTER_REPORT_MS) return
+              if (last && last.x === pointer.x && last.y === pointer.y) return
+              lastPointerReportRef.current = { x: pointer.x, y: pointer.y, at: now }
+              reportToServer({ type: 'pointer_updated', x: pointer.x, y: pointer.y, button, at: now })
+            }}
             onChange={(_elements, appState) => {
               if (appState?.theme && appState.theme !== theme) {
                 setTheme(appState.theme)
